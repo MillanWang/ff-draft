@@ -1,4 +1,5 @@
-import { context, evaluate, upgrades } from "./engine.mjs";
+import { decisions } from "./decisions.mjs";
+import { context, evaluate } from "./engine.mjs";
 import { SLOT_NAMES, normTeam } from "./lineup.mjs";
 const $ = (id) => document.getElementById(id);
 const api = "https://api.sleeper.app/v1/";
@@ -20,7 +21,11 @@ async function games(year, w) {
     const map = {};
     for (const [date, home, away] of weeks[w]) {
       for (const team of [home, away]) {
-        map[normTeam(team)] = { time: Date.parse(date), state: "scheduled", fallback: true };
+        map[normTeam(team)] = {
+          time: Date.parse(date),
+          state: "scheduled",
+          fallback: true,
+        };
       }
     }
     return map;
@@ -162,8 +167,11 @@ async function refresh(force = false) {
     let html = card(intro, body);
     const ready =
       t.safe && (planning || !!ctx.opponent) && !(ctx.bye && !planning);
-    if (Object.values(schedule).some(g => g.fallback)) {
-      html += card("Saved kickoff schedule · Dec 16", "Live game status unavailable. Verify kickoff changes and locks in Sleeper.");
+    if (Object.values(schedule).some((g) => g.fallback)) {
+      html += card(
+        "Saved kickoff schedule · Dec 16",
+        "Live game status unavailable. Verify kickoff changes and locks in Sleeper.",
+      );
     }
     const missing = t.players.filter(
       (id) => !t.locked.has(id) && t.projected(id) == null,
@@ -201,7 +209,7 @@ async function refresh(force = false) {
             : "") +
           (t.incomplete ? "<p>Unfilled slots need review.</p>" : ""),
       );
-      const moves = upgrades(t, pool, l.roster_positions.length);
+
       const nextWeek = w + 1;
       const follow =
         nextWeek <= 17
@@ -228,56 +236,162 @@ async function refresh(force = false) {
               )
               .catch(() => null)
           : null;
-      if (follow?.safe && !follow.incomplete) {
-        for (const m of moves) {
-          const net = (drop) =>
-            follow.optimize([
-              ...follow.players.filter((id) => id !== drop),
-              m.add,
-            ]).total - follow.best.total;
-          m.drops.sort((a, b) => net(b) - net(a));
-          m.future = net(m.drops[0]);
-        }
-        moves.sort((a, b) => b.gain - a.gain || b.future - a.future);
-      }
+      const rivals = rs
+        .filter((r) => r.roster_id !== me.roster_id)
+        .map((r) => ({
+          id: r.roster_id,
+          team: build(r),
+          budget:
+            l.settings.waiver_budget - (r.settings.waiver_budget_used || 0),
+          opponent:
+            w === ctx.target &&
+            (ctx.possible.includes(r.roster_id) ||
+              ctx.opponent?.roster_id === r.roster_id),
+        }));
+      const { groups, pair, checked } = decisions(
+        t,
+        pool,
+        l.roster_positions.length,
+        follow,
+        rivals,
+      );
+      const signed = (n) => (n > 0 ? "+" : "") + n.toFixed(2);
+      const dropText = (m) =>
+        m.drops.length
+          ? "If dropping " + m.drops.map(name).join(" and ")
+          : "No drop needed";
+      const next = (m) =>
+        m.future == null
+          ? "Next week unavailable"
+          : "W" + nextWeek + " " + signed(m.future);
+      const tradeoff = (m) =>
+        dropText(m) +
+        (m.drops.some(
+          (d) => !m.adds.some((a) => db[a].position === db[d].position),
+        )
+          ? " · reduces depth at " +
+            [
+              ...new Set(
+                m.drops
+                  .filter(
+                    (d) =>
+                      !m.adds.some((a) => db[a].position === db[d].position),
+                  )
+                  .map((d) => escape(db[d].position)),
+              ),
+            ].join(", ")
+          : "") +
+        " · " +
+        next(m) +
+        " · backup loss up to " +
+        m.depthLoss.toFixed(2);
+      if (pair)
+        html += card(
+          "Week " + w + " · Two pickups together",
+          row(pair.adds.map(name).join(" + "), signed(pair.gain)) +
+            (pair.gain - groups[0][0].gain < 0.5
+              ? "<details><summary>Only " +
+                signed(pair.gain - groups[0][0].gain) +
+                " beyond the top pickup. Consider keeping your depth.</summary>"
+              : "<details open><summary>Combined impact</summary>") +
+            "<p>" +
+            tradeoff(pair) +
+            "</p><small>Best pair among the leading options below, assuming both claims clear.</small></details>",
+        );
       html += card(
-        "Week " + w + " · Potential upgrades",
-        moves
-          .slice(0, 6)
-          .map(
-            (m) =>
-              "<details><summary>" +
+        "Week " + w + " · Waiver decisions",
+        groups
+          .map(([m, ...others]) => {
+            const alt = others[0],
+              gap = alt ? m.gain - alt.gain : null;
+            const margin = alt
+              ? "<p>" +
+                (gap < 0.5 ? "Close call · " : "") +
+                "Lead over " +
+                name(alt.add) +
+                " is " +
+                gap.toFixed(2) +
+                " points.</p>"
+              : "";
+            const why = m.displaced
+              ? " replaces " +
+                name(m.displaced) +
+                " (" +
+                t.points(m.displaced).toFixed(2) +
+                ") in the projected lineup."
+              : " fills an open slot.";
+            const demand = m.demand
+              .map((r) =>
+                row(
+                  teamName(r.id) +
+                    (r.opponent ? " · matchup path" : "") +
+                    (r.incomplete ? " · incomplete lineup" : "") +
+                    " · $" +
+                    r.budget +
+                    " left",
+                  signed(r.gain),
+                ),
+              )
+              .join("");
+            const alternatives = others
+              .slice(0, 3)
+              .map((x) =>
+                row(
+                  name(x.add) +
+                    " · " +
+                    x.demand.length +
+                    " other teams benefit",
+                  signed(x.gain),
+                ),
+              )
+              .join("");
+            return (
+              '<article style="padding:12px 0;border-top:1px solid var(--line)">' +
+              row(m.slot + " · " + name(m.add), signed(m.gain)) +
+              (m.gain < 0.5
+                ? "<p>Marginal gain under 0.50. Consider holding.</p>"
+                : "") +
+              "<p>" +
               name(m.add) +
-              " · <strong>+" +
-              m.gain +
-              "</strong></summary><p>" +
-              (m.drops[0]
-                ? "Possible drops (choose one) · " +
-                  m.drops
-                    .map(
-                      (drop) =>
-                        name(drop) +
-                        (m.future == null
-                          ? ""
-                          : " (W" +
-                            nextWeek +
-                            " Δ " +
-                            (
-                              follow.optimize([
-                                ...follow.players.filter((id) => id !== drop),
-                                m.add,
-                              ]).total - follow.best.total
-                            ).toFixed(1) +
-                            ")"),
-                    )
-                    .join(", ")
-                : "Open roster spot") +
-              "</p></details>",
-          )
+              " (" +
+              t.points(m.add).toFixed(2) +
+              ")" +
+              why +
+              "</p><p>" +
+              tradeoff(m) +
+              "</p>" +
+              margin +
+              "<details><summary>League fit · " +
+              m.demand.length +
+              " of " +
+              checked +
+              " other teams benefit</summary>" +
+              demand +
+              "<small>Projected lineup gain if added. This does not predict bids or waiver eligibility.</small></details>" +
+              (alternatives
+                ? "<details><summary>Alternatives</summary>" +
+                  alternatives +
+                  "</details>"
+                : "") +
+              (m.candidates.length > 1
+                ? "<details><summary>Other drop scenarios</summary>" +
+                  m.candidates
+                    .slice(1)
+                    .map((x) => "<p>" + tradeoff(x) + "</p>")
+                    .join("") +
+                  "</details>"
+                : "") +
+              "</article>"
+            );
+          })
           .join("") || "No projected gains identified.",
       );
       html +=
-        '<p class="dim">Ranked by selected week, then next week when available. Verify waiver timing, drop restrictions and future value in Sleeper.</p>';
+        '<p class="dim">Checked ' +
+        checked +
+        " of " +
+        rivals.length +
+        " other rosters. Ranked by projected gain, next week, then league demand on ties. Backup loss measures the largest cost of a drop if one movable starter is absent in either evaluated week. Check injuries and waiver rules before claiming.</p>";
       html += card(
         "Week " +
           w +
