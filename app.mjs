@@ -13,6 +13,20 @@ async function get(url) {
   return res.json();
 }
 async function games(year, w) {
+  try {
+    return await liveGames(year, w);
+  } catch {
+    const weeks = await get("./kickoffs-" + year + ".json");
+    const map = {};
+    for (const [date, home, away] of weeks[w]) {
+      for (const team of [home, away]) {
+        map[normTeam(team)] = { time: Date.parse(date), state: "scheduled", fallback: true };
+      }
+    }
+    return map;
+  }
+}
+async function liveGames(year, w) {
   const data = await get(
     "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week=" +
       w +
@@ -148,6 +162,9 @@ async function refresh(force = false) {
     let html = card(intro, body);
     const ready =
       t.safe && (planning || !!ctx.opponent) && !(ctx.bye && !planning);
+    if (Object.values(schedule).some(g => g.fallback)) {
+      html += card("Saved kickoff schedule · Dec 16", "Live game status unavailable. Verify kickoff changes and locks in Sleeper.");
+    }
     const missing = t.players.filter(
       (id) => !t.locked.has(id) && t.projected(id) == null,
     );
