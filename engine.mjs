@@ -72,7 +72,7 @@ export function evaluate({
     !!game(id) &&
     game(id).time > now &&
     !started(id) &&
-    !OUT_STATUSES.has(db[id]?.injury_status) &&
+    (planning || !OUT_STATUSES.has(db[id]?.injury_status)) &&
     projected(id) != null;
   const points = (id) =>
     locked.has(id) ? (actual[id] ?? 0) : (projected(id) ?? 0);
@@ -117,8 +117,7 @@ export function upgrades(team, candidates, capacity) {
     .filter(team.eligible)
     .flatMap((add) => {
       const full = team.optimize([...team.players, add]);
-      if (full.total <= team.best.total || !full.line.some((x) => x[1] === add))
-        return [];
+      if (!full.line.some((x) => x[1] === add)) return [];
       const selected = new Set(full.line.map((x) => x[1]));
       const feasible = drops.filter((id) => !id || !selected.has(id));
       if (!feasible.length) return [];

@@ -269,6 +269,20 @@
           ↻ Players DB
         </button>
       </div>
+      <details class="card">
+        <summary>Decision journal · private export</summary>
+        <p>
+          Record bids, final choices and alternatives before kickoff. Download a
+          fresh snapshot for each game window. Files stay on your device.
+        </p>
+        <textarea
+          id="notes"
+          style="width: 100%; font: inherit"
+          rows="3"
+          placeholder="My decision and why"
+        ></textarea>
+        <button id="save" disabled>Download snapshot</button>
+      </details>
       <div id="app"></div>
     </div>
 
@@ -305,6 +319,6 @@
         color: var(--grn);
       }
     </style>
-    <script type="module" src="./app.mjs?v=league1"></script>
+    <script type="module" src="./app.mjs?v=review2"></script>
   </body>
 </html>

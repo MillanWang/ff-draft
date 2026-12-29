@@ -103,3 +103,92 @@ assert.equal(decisions(user, [], 2, null, []).pair, null);
 console.log(
   "League comparison, alternative grouping and combined drop checks passed",
 );
+import { flexibility, clearance, contingencies } from "./strategy.mjs";
+const early = { position: "RB", team: "A" },
+  late = {
+    position: "RB",
+    team: "B",
+    injury_status: "Questionable",
+    depth_chart_order: 1,
+  };
+const players = {
+  swift: early,
+  bijan: late,
+  pollard: early,
+  extra: { position: "RB", team: "C" },
+  coker: { position: "RB", team: "B" },
+  backup: { ...late, depth_chart_order: 2 },
+};
+const sched = { C: { time: 25 }, A: { time: 20 }, B: { time: 40 } };
+const starters = ["0", "bijan", "pollard", "0", "0", "0", "swift"];
+const flexTeam = evaluate({
+  roster: {
+    players: ["swift", "bijan", "pollard", "extra", "coker"],
+    starters,
+  },
+  db: players,
+  schedule: sched,
+  now: 10,
+  rules: {},
+  projections: {
+    extra: { pts_ppr: 11 },
+    swift: { pts_ppr: 12 },
+    bijan: { pts_ppr: 17 },
+    pollard: { pts_ppr: 15 },
+    coker: { pts_ppr: 10 },
+  },
+});
+assert.equal(flexibility(flexTeam, players, sched).line[7][1], "bijan");
+assert.equal(flexibility(flexTeam, players, sched).changes.length, 2);
+const [plan] = contingencies(
+  flexTeam,
+  players,
+  sched,
+  [],
+  [{ id: 2, team: { players: ["backup"] } }],
+);
+assert.equal(plan.backups[0].r, 2);
+assert.equal(plan.replacement, "coker");
+flexTeam.locked.add("swift");
+assert.equal(flexibility(flexTeam, players, sched).line[6][1], "swift");
+assert.equal(
+  clearance(
+    [{ status: "complete", drops: { a: 1 }, status_updated: 10 }],
+    { waiver_clear_days: 2 },
+    100,
+  ).get("a"),
+  172800010,
+);
+console.log("FLEX timing, backup, opponent and waiver checks passed");
+import { replay } from "./replay.mjs";
+const ids = ["q", "r", "r2", "w", "w2", "te", "r3", "r4", "k", "d"];
+const positions = ["QB", "RB", "RB", "WR", "WR", "TE", "RB", "RB", "K", "DEF"];
+const snapshot = {
+  version: 1,
+  week: 3,
+  now: 1,
+  opponent: 2,
+  roster: { roster_id: 1, players: ids, starters: ids },
+  db: Object.fromEntries(
+    ids.map((id, i) => [id, { position: positions[i], team: "A" }]),
+  ),
+  schedule: { A: { time: 10 } },
+  rules: {},
+  pool: [],
+  projections: Object.fromEntries(ids.map((id) => [id, { pts_ppr: 9 }])),
+};
+const replayRows = [
+  {
+    matchup_id: 1,
+    roster_id: 1,
+    starters: ids,
+    points: 100,
+    players_points: Object.fromEntries(ids.map((id) => [id, 10])),
+  },
+  { matchup_id: 1, roster_id: 2, points: 95 },
+];
+const results = replay(snapshot, replayRows);
+assert.equal(results.totals.league.margin, 5);
+assert.equal(results.leagueMAE.QB, 1);
+assert.throws(() => replay({ ...snapshot, planning: true }, replayRows));
+console.log("Offline replay checks passed");

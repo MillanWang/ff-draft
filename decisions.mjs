@@ -1,4 +1,4 @@
-import { upgrades } from "./engine.mjs";
+import { upgrades } from "./engine.mjs?v=review2";
 
 const value = (lineup) => lineup.line.reduce((sum, row) => sum + row[2], 0);
 const diff = (a, b) => Math.round((value(a) - value(b)) * 100) / 100;

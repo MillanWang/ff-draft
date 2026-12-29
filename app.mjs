@@ -1,5 +1,6 @@
-import { decisions } from "./decisions.mjs";
-import { context, evaluate } from "./engine.mjs";
+import { flexibility, contingencies, clearance } from "./strategy.mjs";
+import { decisions } from "./decisions.mjs?v=review2";
+import { context, evaluate } from "./engine.mjs?v=review2";
 import { SLOT_NAMES, normTeam } from "./lineup.mjs";
 const $ = (id) => document.getElementById(id);
 const api = "https://api.sleeper.app/v1/";
@@ -48,6 +49,7 @@ async function liveGames(year, w) {
     }
   return map;
 }
+let initialReview = location.search === "?review=current";
 let db,
   updated = 0,
   selected = 0,
@@ -66,6 +68,7 @@ const clock = (t) => new Date(t).toLocaleString();
 async function refresh(force = false) {
   if (busy) return;
   busy = true;
+  $("save").disabled = true;
   $("status").textContent = "Checking Sleeper and kickoff times…";
   try {
     const [state, l, rs, users, bracket, players] = await Promise.all([
@@ -87,7 +90,16 @@ async function refresh(force = false) {
     )
       throw Error("Unsupported slots");
     const me = rs.find((r) => r.owner_id === owner);
-    const matches = await get(league + "/matchups/" + state.week);
+    const [matches, history] = await Promise.all([
+      get(league + "/matchups/" + state.week),
+      Promise.all(
+        [state.week, state.week - 1].map((i) =>
+          get(league + "/transactions/" + i),
+        ),
+      )
+        .then((x) => x.flat())
+        .catch(() => null),
+    ]);
     const ctx = context(
       matches,
       bracket || [],
@@ -95,6 +107,10 @@ async function refresh(force = false) {
       state.week,
       l.settings.playoff_week_start,
     );
+    if (initialReview) {
+      selected = state.week;
+      initialReview = false;
+    }
     const w = selected || ctx.target;
     const planning = w !== state.week;
     const [projections, schedule] = await Promise.all([
@@ -166,7 +182,9 @@ async function refresh(force = false) {
       "</select>";
     let html = card(intro, body);
     const ready =
-      t.safe && (planning || !!ctx.opponent) && !(ctx.bye && !planning);
+      t.safe &&
+      (planning || !!ctx.opponent || selected === w) &&
+      !(ctx.bye && !planning);
     if (Object.values(schedule).some((g) => g.fallback)) {
       html += card(
         "Saved kickoff schedule · Dec 16",
@@ -183,16 +201,67 @@ async function refresh(force = false) {
         "Advice paused",
         !t.safe
           ? "Incomplete schedule or player data. Check Sleeper."
-          : "No competitive matchup confirmed this week.",
+          : "No confirmed matchup. Select this week manually to review hypothetical moves.",
       );
     const owned = new Set(rs.flatMap((r) => r.players || []));
+    const until = clearance(history, l.settings, now);
+    const currentGames = planning
+      ? await games(state.season, state.week).catch(() => ({}))
+      : schedule;
+    const canClaim = (id) =>
+      history &&
+      !l.settings.disable_adds &&
+      currentGames[normTeam(db[id]?.team)]?.time > now &&
+      !until.has(id);
     const pool = Object.keys(projections).filter(
       (id) =>
         !owned.has(id) &&
+        canClaim(id) &&
         SLOT_NAMES.includes(db[id]?.position) &&
         t.eligible(id),
     );
     if (ready) {
+      const flex = flexibility(t, db, schedule);
+      const close = [];
+      for (const [, id] of flex.line) {
+        if (!id || t.locked.has(id)) continue;
+        const alt = t.optimize(t.players.filter((x) => x !== id));
+        const other = alt.line.find(
+          ([, x]) => x && !flex.line.some((y) => y[1] === x),
+        )?.[1];
+        if (!other) continue;
+        const gap = t.points(id) - t.points(other);
+        if (gap >= 0 && gap < 1.5)
+          close.push(
+            row(name(id) + " over " + name(other), "+" + gap.toFixed(2)),
+          );
+      }
+      if (close.length)
+        html += card(
+          "Close calls · under 1.5 points",
+          close.join("") +
+            "<small>Recheck availability and workload before the earlier kickoff.</small>",
+        );
+      if (flex.changes.length)
+        html += card(
+          "Keep FLEX open longer",
+          flex.changes
+            .map(({ id, target, time }) =>
+              row(name(id) + " → " + target, clock(time)),
+            )
+            .join("") +
+            "<small>Set these slots before the earliest affected kickoff. Same projected total.</small>",
+        );
+      if (!planning && !ctx.opponent)
+        html += card(
+          "Hypothetical review",
+          "No confirmed opponent. Verify matchup status before acting.",
+        );
+      if (planning)
+        html += card(
+          "Future availability",
+          "Future totals assume projected players return. Verify current injury tags before setting starters.",
+        );
       const changes = t.best.line
         .filter(([, id]) => id && !t.starters.includes(id))
         .map((x) => name(x[1]));
@@ -210,6 +279,18 @@ async function refresh(force = false) {
           (t.incomplete ? "<p>Unfilled slots need review.</p>" : ""),
       );
 
+      html += card(
+        "Waiver timing · $" + budget + " remaining",
+        (!history || l.settings.disable_adds
+          ? "Claims paused. Transaction data unavailable or adds disabled."
+          : "Unrostered candidates only. Verify claim status and processing in Sleeper. Recent drops held out for " +
+            l.settings.waiver_clear_days +
+            " days.") +
+          [...until]
+            .filter(([id]) => !owned.has(id) && t.eligible(id))
+            .map(([id, ms]) => row(name(id) + " · estimate", clock(ms)))
+            .join(""),
+      );
       const nextWeek = w + 1;
       const follow =
         nextWeek <= 17
@@ -248,6 +329,44 @@ async function refresh(force = false) {
             (ctx.possible.includes(r.roster_id) ||
               ctx.opponent?.roster_id === r.roster_id),
         }));
+      const plans = contingencies(t, db, schedule, pool, rivals);
+      if (plans.length)
+        html += card(
+          "If a starter sits",
+          plans
+            .map(
+              ({ id, time, replacement, free, backups }) =>
+                "<p><b>" +
+                name(id) +
+                " · " +
+                escape(db[id].injury_status) +
+                "</b> · check by " +
+                clock(time - 5400000) +
+                "</p><p>" +
+                (replacement
+                  ? "Later or same-window cover · " + name(replacement)
+                  : "No later bench replacement identified.") +
+                (free
+                  ? "<br>Unrostered option · " +
+                    name(free) +
+                    " (" +
+                    t.points(free).toFixed(1) +
+                    "). Check eligibility."
+                  : "") +
+                backups
+                  .map(
+                    ({ x, r }) =>
+                      "<br>" +
+                      teamName(r) +
+                      " holds " +
+                      name(x) +
+                      ", second on the depth chart.",
+                  )
+                  .join("") +
+                "</p>",
+            )
+            .join(""),
+        );
       const { groups, pair, checked } = decisions(
         t,
         pool,
@@ -347,7 +466,15 @@ async function refresh(force = false) {
               .join("");
             return (
               '<article style="padding:12px 0;border-top:1px solid var(--line)">' +
-              row(m.slot + " · " + name(m.add), signed(m.gain)) +
+              row(
+                "<b>Add " +
+                  name(m.add) +
+                  (m.drops.length
+                    ? " → Drop " + m.drops.map(name).join(" and ")
+                    : " · open spot") +
+                  "</b>",
+                signed(m.gain),
+              ) +
               (m.gain < 0.5
                 ? "<p>Marginal gain under 0.50. Consider holding.</p>"
                 : "") +
@@ -403,7 +530,7 @@ async function refresh(force = false) {
               : "Best legal lineup") +
           " · " +
           t.best.total,
-        t.best.line
+        flex.line
           .map(([slot, id, pts]) => {
             const g = schedule[normTeam(db[id]?.team)];
             return row(
@@ -442,6 +569,61 @@ async function refresh(force = false) {
         .join(""),
     );
     $("app").innerHTML = html;
+    $("save").disabled = !ready;
+    $("save").onclick = () => {
+      const snapshot = {
+        version: 1,
+        season: state.season,
+        week: w,
+        now,
+        updated,
+        saved: Date.now(),
+        notes: $("notes").value,
+        league: l.league_id,
+        roster: me,
+        opponent: ctx.opponent?.roster_id,
+        planning,
+        match: matches.find((m) => m.roster_id === me.roster_id),
+        rules: l.scoring_settings,
+        schedule,
+        projections,
+        pool,
+        owned: [...owned],
+        db: Object.fromEntries(
+          [...new Set([...me.players, ...Object.keys(projections)])].map(
+            (id) => {
+              const p = db[id];
+              return [
+                id,
+                {
+                  full_name: p?.full_name,
+                  team: p?.team,
+                  position: p?.position,
+                  injury_status: p?.injury_status,
+                },
+              ];
+            },
+          ),
+        ),
+        advice: $("app").textContent,
+        transactions: history
+          ?.filter((tx) => tx.roster_ids?.includes(me.roster_id))
+          .map((tx) => ({
+            status: tx.status,
+            adds: tx.adds,
+            drops: tx.drops,
+            bid: tx.settings?.waiver_bid,
+          })),
+        recommended: flexibility(t, db, schedule).line,
+      };
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(
+        new Blob([JSON.stringify(snapshot)], { type: "application/json" }),
+      );
+      link.download = "ff-" + state.season + "-w" + w + "-" + now + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    };
     $("week").value = selected;
     $("week").onchange = (e) => {
       selected = Number(e.target.value);
